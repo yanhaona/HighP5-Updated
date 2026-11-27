@@ -74,3 +74,27 @@ calls inside `Space B`, and the interaction between partitioned hidden states
 and recurrent reductions. Then compare losses, final probabilities, and all
 updated parameters against the sequential C++ reference. Backend phase timing
 splits also remain estimates as documented in the CNN section.
+
+# HighP5 language feedback from the LSTM implementation
+
+The LSTM draft targets only the segmented backend. It uses arrays, stage
+expressions, scalar reductions, loops, `@Extern` math calls, and an LPS partition
+to express four gates, hidden/cell state, softmax, and backpropagation through
+time. The source has not been compiled; risks below need validation against the
+actual parser, type checker, and runtime.
+
+| Limitation or friction | Effect in this LSTM | Suggested language enhancement |
+|---|---|---|
+| Four gate affine transforms share input/recurrent matrices and gate-specific slices | The draft spells out the four reductions and gate index arithmetic manually. | Add a batched affine/gate operation with explicit gate axis and a documented memory layout. |
+| Each timestep depends on both prior hidden state and prior cell state | Sequence time is inherently ordered for this model, limiting time-axis parallelism. | Add a scan/recurrence abstraction with multiple carried states and legal backend scheduling. |
+| BPTT must carry hidden and cell derivatives in reverse time | The draft manually maintains two reverse dependencies and gate derivative formulas. | Add reverse scan support with forward-cache access and automatic or reusable recurrence-gradient patterns. |
+| Sample-parallel full-batch SGD needs reductions over all 218 parameter-gradient values | The HighP5 version accumulates samples sequentially; the C++ variants parallelize samples and reduce gradients. | Add deterministic array-valued LPS reductions for parameter tensors and describe their synchronization cost. |
+| Hidden-state partitioning interacts with recurrent affine reductions over hidden units | Existing examples do not clearly demonstrate the ownership and cross-LPS reduction needed for scalable recurrent layers. | Specify replicated versus distributed tensor semantics and provide collective reduction examples for recurrent workloads. |
+| Gate dimension (four times hidden width) and state dimension (hidden width) are related shapes | Gate slice offsets and array shapes are derived manually. | Add shape expressions, tensor views/slices, and compile-time shape checking. |
+| Sigmoid/tanh/softmax math relies on external C++ math functions | Precision and portability depend on the target library; the current sigmoid expression can overflow for large negative inputs. | Provide stable standard math intrinsics and target-specific implementations with defined precision. |
+
+Before performance comparison, compile the HighP5 LSTM and validate its gate
+array indexing, reduction reset behavior, reverse-time loop, and partitioned
+state semantics. Compare the resulting losses, probabilities, and parameter
+updates with the sequential reference. Backend phase split timing remains an
+estimate because accumulated barrier waits can overlap computation.

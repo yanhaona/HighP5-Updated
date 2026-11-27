@@ -1,0 +1,286 @@
+Function lstm_exp(value) {
+	result = 0.0
+	@Extern {
+		@Language "C++"
+		@Includes { math.h }
+		${ result = exp(value); }$
+	}
+	return result
+}
+Function lstm_log(value) {
+	result = 0.0
+	@Extern {
+		@Language "C++"
+		@Includes { math.h }
+		${ result = log(value); }$
+	}
+	return result
+}
+Function lstm_tanh(value) {
+	result = 0.0
+	@Extern {
+		@Language "C++"
+		@Includes { math.h }
+		${ result = tanh(value); }$
+	}
+	return result
+}
+Function lstm_sigmoid(value) {
+	result = 0.0
+	if (value >= 0.0) {
+		result = 1.0 / (1.0 + lstm_exp(-value))
+	} else {
+		z = lstm_exp(value)
+		result = z / (1.0 + z)
+	}
+	return result
+}
+
+Program (args) {
+	// The segmented backend emits per-segment input/setup, computation,
+	// communication/synchronization, and elapsed-time timing messages.
+	lstmEnv = new TaskEnvironment(name: "LSTM Training")
+	bind_input(lstmEnv, "sequences", args.sequences_file)
+	bind_input(lstmEnv, "labels", args.labels_file)
+	bind_input(lstmEnv, "input_weights", args.input_weights_file)
+	bind_input(lstmEnv, "recurrent_weights", args.recurrent_weights_file)
+	bind_input(lstmEnv, "gate_bias", args.gate_bias_file)
+	bind_input(lstmEnv, "output_weights", args.output_weights_file)
+	bind_input(lstmEnv, "output_bias", args.output_bias_file)
+	lstmEnv.epochs = args.epochs
+	lstmEnv.learning_rate = args.learning_rate
+	execute(task: "LSTM Training"; environment: lstmEnv; partition: args.hidden_partitions)
+	bind_output(lstmEnv, "input_weights", args.input_weights_final_file)
+	bind_output(lstmEnv, "recurrent_weights", args.recurrent_weights_final_file)
+	bind_output(lstmEnv, "gate_bias", args.gate_bias_final_file)
+	bind_output(lstmEnv, "output_weights", args.output_weights_final_file)
+	bind_output(lstmEnv, "output_bias", args.output_bias_final_file)
+	bind_output(lstmEnv, "loss_history", args.loss_file)
+	bind_output(lstmEnv, "probabilities_out", args.probabilities_file)
+}
+
+Task "LSTM Training":
+	Define:
+		sequences: 3d Array of Real double-precision
+		labels: 1d Array of Integer
+		input_weights: 2d Array of Real double-precision
+		recurrent_weights: 2d Array of Real double-precision
+		gate_bias, output_bias: 1d Array of Real double-precision
+		output_weights: 2d Array of Real double-precision
+		hidden_state, cell_state, delta_hidden, delta_cell: 2d Array of Real double-precision
+		gate_values, gate_delta: 2d Array of Real double-precision
+		logits, probabilities, output_delta: 1d Array of Real double-precision
+		grad_input_weights, grad_recurrent_weights: 2d Array of Real double-precision
+		grad_gate_bias, grad_output_bias: 1d Array of Real double-precision
+		grad_output_weights: 2d Array of Real double-precision
+		probabilities_out: 2d Array of Real double-precision
+		loss_history: 1d Array of Real double-precision
+		epochs: Integer
+		learning_rate: Real double-precision
+		softmax_max, softmax_sum, sample_loss: Real double-precision Reduction
+	Environment:
+		sequences, labels, input_weights, recurrent_weights, gate_bias: link
+		output_weights, output_bias, epochs, learning_rate: link
+		hidden_state, cell_state, delta_hidden, delta_cell: create
+		gate_values, gate_delta: create
+		logits, probabilities, output_delta: create
+		grad_input_weights, grad_recurrent_weights, grad_gate_bias: create
+		grad_output_weights, grad_output_bias: create
+		probabilities_out, loss_history: create
+	Initialize:
+		hidden_state.dimension1 = sequences.dimension2 + 1
+		hidden_state.dimension2 = recurrent_weights.dimension1
+		cell_state.dimension1 = sequences.dimension2 + 1
+		cell_state.dimension2 = recurrent_weights.dimension1
+		delta_hidden.dimension1 = sequences.dimension2 + 1
+		delta_hidden.dimension2 = recurrent_weights.dimension1
+		delta_cell.dimension1 = sequences.dimension2 + 1
+		delta_cell.dimension2 = recurrent_weights.dimension1
+		gate_values.dimension1 = sequences.dimension2
+		gate_values.dimension2 = recurrent_weights.dimension2
+		gate_delta.dimension1 = sequences.dimension2
+		gate_delta.dimension2 = recurrent_weights.dimension2
+		logits.dimension = output_weights.dimension2
+		probabilities.dimension = output_weights.dimension2
+		output_delta.dimension = output_weights.dimension2
+		grad_input_weights.dimension = input_weights.dimension
+		grad_recurrent_weights.dimension = recurrent_weights.dimension
+		grad_gate_bias.dimension = gate_bias.dimension
+		grad_output_weights.dimension = output_weights.dimension
+		grad_output_bias.dimension = output_bias.dimension
+		probabilities_out.dimension1 = sequences.dimension1
+		probabilities_out.dimension2 = output_weights.dimension2
+		loss_history.dimension = epochs
+	Stages:
+		clear_gradients(giw, grw, ggb, gow, gob) {
+			do { giw[i][q] = 0.0 } for i, q in giw
+			do { grw[k][q] = 0.0 } for k, q in grw
+			do { ggb[q] = 0.0 } for q in ggb
+			do { gow[h][c] = 0.0 } for h, c in gow
+			do { gob[c] = 0.0 } for c in gob
+		}
+		forward_lstm(sequences, sample, input_weights, recurrent_weights, gate_bias,
+					 hidden_state, cell_state, gate_values) {
+			do {
+				qi = h
+				qf = hidden_state.dimension2 + h
+				qo = 2 * hidden_state.dimension2 + h
+				qg = 3 * hidden_state.dimension2 + h
+				ai = reduce("sum", sequences[sample][t][i] * input_weights[i][qi]) +
+					reduce("sum", hidden_state[t][k] * recurrent_weights[k][qi]) + gate_bias[qi]
+				af = reduce("sum", sequences[sample][t][i] * input_weights[i][qf]) +
+					reduce("sum", hidden_state[t][k] * recurrent_weights[k][qf]) + gate_bias[qf]
+				ao = reduce("sum", sequences[sample][t][i] * input_weights[i][qo]) +
+					reduce("sum", hidden_state[t][k] * recurrent_weights[k][qo]) + gate_bias[qo]
+				ag = reduce("sum", sequences[sample][t][i] * input_weights[i][qg]) +
+					reduce("sum", hidden_state[t][k] * recurrent_weights[k][qg]) + gate_bias[qg]
+				gate_values[t][qi] = lstm_sigmoid(ai)
+				gate_values[t][qf] = lstm_sigmoid(af)
+				gate_values[t][qo] = lstm_sigmoid(ao)
+				gate_values[t][qg] = lstm_tanh(ag)
+				cell_state[t + 1][h] = gate_values[t][qf] * cell_state[t][h] + gate_values[t][qi] * gate_values[t][qg]
+				hidden_state[t + 1][h] = gate_values[t][qo] * lstm_tanh(cell_state[t + 1][h])
+			} for t, h in hidden_state and t < sequences.dimension2; i in sequences[sample][t]; k in hidden_state[t]
+		}
+		compute_logits(hidden_state, output_weights, output_bias, logits) {
+			last = hidden_state.dimension1 - 1
+			do { logits[c] = reduce("sum", hidden_state[last][h] * output_weights[h][c]) + output_bias[c] }
+				for c in logits; h in hidden_state[last]
+		}
+		find_max(logits, result) { do { reduce(result, "max", logits[c]) } for c in logits }
+		find_exp_sum(logits, maximum, result) {
+			do { reduce(result, "sum", lstm_exp(logits[c] - maximum)) } for c in logits
+		}
+		apply_softmax(logits, maximum, denominator, probabilities) {
+			do { probabilities[c] = lstm_exp(logits[c] - maximum) / denominator } for c in probabilities
+		}
+		cross_entropy(logits, labels, sample, maximum, denominator, result) {
+			label = labels[sample]
+			do { if (c == label) { reduce(result, "sum", lstm_log(denominator) + maximum - logits[c]) } } for c in logits
+		}
+		compute_output_delta(probabilities, labels, sample, output_delta) {
+			label = labels[sample]
+			do { if (c == label) { output_delta[c] = probabilities[c] - 1.0 }
+				else { output_delta[c] = probabilities[c] } } for c in output_delta
+		}
+		accumulate_output_gradient(hidden_state, output_delta, grad_output_weights, grad_output_bias) {
+			last = hidden_state.dimension1 - 1
+			do { grad_output_weights[h][c] = grad_output_weights[h][c] + hidden_state[last][h] * output_delta[c] }
+				for h, c in grad_output_weights
+			do { grad_output_bias[c] = grad_output_bias[c] + output_delta[c] } for c in grad_output_bias
+		}
+		initialize_last_delta(output_weights, output_delta, delta_hidden, delta_cell) {
+			last = delta_hidden.dimension1 - 1
+			do { delta_hidden[last][h] = reduce("sum", output_weights[h][c] * output_delta[c]) }
+				for h in delta_hidden[last]; c in output_delta
+			do { delta_cell[last][h] = 0.0 } for h in delta_cell[last]
+		}
+		backpropagate_step(sequences, sample, input_weights, recurrent_weights, hidden_state, cell_state,
+						gate_values, gate_delta, delta_hidden, delta_cell, grad_input_weights,
+						grad_recurrent_weights, grad_gate_bias, step) {
+			do {
+				qi = h
+				qf = hidden_state.dimension2 + h
+				qo = 2 * hidden_state.dimension2 + h
+				qg = 3 * hidden_state.dimension2 + h
+				i_gate = gate_values[step][qi]
+				f_gate = gate_values[step][qf]
+				o_gate = gate_values[step][qo]
+				g_gate = gate_values[step][qg]
+				tanh_cell = lstm_tanh(cell_state[step + 1][h])
+				dc_total = delta_cell[step + 1][h] + delta_hidden[step + 1][h] * o_gate * (1.0 - tanh_cell * tanh_cell)
+				di = dc_total * g_gate
+				df = dc_total * cell_state[step][h]
+				do = delta_hidden[step + 1][h] * tanh_cell
+				dg = dc_total * i_gate
+				gate_delta[step][qi] = di * i_gate * (1.0 - i_gate)
+				gate_delta[step][qf] = df * f_gate * (1.0 - f_gate)
+				gate_delta[step][qo] = do * o_gate * (1.0 - o_gate)
+				gate_delta[step][qg] = dg * (1.0 - g_gate * g_gate)
+				delta_cell[step][h] = dc_total * f_gate
+				grad_gate_bias[qi] = grad_gate_bias[qi] + gate_delta[step][qi]
+				grad_gate_bias[qf] = grad_gate_bias[qf] + gate_delta[step][qf]
+				grad_gate_bias[qo] = grad_gate_bias[qo] + gate_delta[step][qo]
+				grad_gate_bias[qg] = grad_gate_bias[qg] + gate_delta[step][qg]
+				do { grad_input_weights[i][qi] = grad_input_weights[i][qi] + sequences[sample][step][i] * gate_delta[step][qi] }
+					for i in sequences[sample][step]
+				do { grad_input_weights[i][qf] = grad_input_weights[i][qf] + sequences[sample][step][i] * gate_delta[step][qf] }
+					for i in sequences[sample][step]
+				do { grad_input_weights[i][qo] = grad_input_weights[i][qo] + sequences[sample][step][i] * gate_delta[step][qo] }
+					for i in sequences[sample][step]
+				do { grad_input_weights[i][qg] = grad_input_weights[i][qg] + sequences[sample][step][i] * gate_delta[step][qg] }
+					for i in sequences[sample][step]
+				do { grad_recurrent_weights[k][qi] = grad_recurrent_weights[k][qi] + hidden_state[step][k] * gate_delta[step][qi] }
+					for k in hidden_state[step]
+				do { grad_recurrent_weights[k][qf] = grad_recurrent_weights[k][qf] + hidden_state[step][k] * gate_delta[step][qf] }
+					for k in hidden_state[step]
+				do { grad_recurrent_weights[k][qo] = grad_recurrent_weights[k][qo] + hidden_state[step][k] * gate_delta[step][qo] }
+					for k in hidden_state[step]
+				do { grad_recurrent_weights[k][qg] = grad_recurrent_weights[k][qg] + hidden_state[step][k] * gate_delta[step][qg] }
+					for k in hidden_state[step]
+			} for h in hidden_state[step]
+			do { delta_hidden[step][k] = reduce("sum", recurrent_weights[k][q] * gate_delta[step][q]) }
+				for k in hidden_state[step]; q in gate_bias
+		}
+		apply_gradients(input_weights, recurrent_weights, gate_bias, output_weights, output_bias,
+						giw, grw, ggb, gow, gob, learning_rate, batch_size) {
+			do { input_weights[i][q] = input_weights[i][q] - learning_rate * giw[i][q] / batch_size } for i, q in input_weights
+			do { recurrent_weights[k][q] = recurrent_weights[k][q] - learning_rate * grw[k][q] / batch_size } for k, q in recurrent_weights
+			do { gate_bias[q] = gate_bias[q] - learning_rate * ggb[q] / batch_size } for q in gate_bias
+			do { output_weights[h][c] = output_weights[h][c] - learning_rate * gow[h][c] / batch_size } for h, c in output_weights
+			do { output_bias[c] = output_bias[c] - learning_rate * gob[c] / batch_size } for c in output_bias
+		}
+	Computation:
+		Space A {
+			epoch = 0
+			do {
+				clear_gradients(grad_input_weights, grad_recurrent_weights, grad_gate_bias, grad_output_weights, grad_output_bias)
+				epoch_loss = 0.0
+				sample = 0
+				do {
+					do { hidden_state[0][h] = 0.0; cell_state[0][h] = 0.0 } for h in hidden_state[0]
+					Space B { forward_lstm(sequences, sample, input_weights, recurrent_weights, gate_bias, hidden_state, cell_state, gate_values) }
+					compute_logits(hidden_state, output_weights, output_bias, logits)
+					find_max(logits, softmax_max)
+					find_exp_sum(logits, softmax_max, softmax_sum)
+					apply_softmax(logits, softmax_max, softmax_sum, probabilities)
+					cross_entropy(logits, labels, sample, softmax_max, softmax_sum, sample_loss)
+					epoch_loss = epoch_loss + sample_loss
+					compute_output_delta(probabilities, labels, sample, output_delta)
+					accumulate_output_gradient(hidden_state, output_delta, grad_output_weights, grad_output_bias)
+					initialize_last_delta(output_weights, output_delta, delta_hidden, delta_cell)
+					step = sequences.dimension2 - 1
+					do {
+						Space B { backpropagate_step(sequences, sample, input_weights, recurrent_weights, hidden_state,
+							cell_state, gate_values, gate_delta, delta_hidden, delta_cell, grad_input_weights,
+							grad_recurrent_weights, grad_gate_bias, step) }
+						step = step - 1
+					} while step >= 0
+					sample = sample + 1
+				} while sample < sequences.dimension1
+				loss_history[epoch] = epoch_loss / sequences.dimension1
+				apply_gradients(input_weights, recurrent_weights, gate_bias, output_weights, output_bias,
+					grad_input_weights, grad_recurrent_weights, grad_gate_bias, grad_output_weights,
+					grad_output_bias, learning_rate, sequences.dimension1)
+				epoch = epoch + 1
+			} while epoch < epochs
+			sample = 0
+			do {
+				do { hidden_state[0][h] = 0.0; cell_state[0][h] = 0.0 } for h in hidden_state[0]
+				Space B { forward_lstm(sequences, sample, input_weights, recurrent_weights, gate_bias, hidden_state, cell_state, gate_values) }
+				compute_logits(hidden_state, output_weights, output_bias, logits)
+				find_max(logits, softmax_max)
+				find_exp_sum(logits, softmax_max, softmax_sum)
+				apply_softmax(logits, softmax_max, softmax_sum, probabilities)
+				do { probabilities_out[sample][c] = probabilities[c] } for c in probabilities
+				sample = sample + 1
+			} while sample < sequences.dimension1
+		}
+	Partition(hidden_partitions):
+		Space A <un-partitioned> {
+			sequences, labels, input_weights, recurrent_weights, gate_bias: replicated
+			output_weights, output_bias, probabilities_out, loss_history: replicated
+		}
+		Space B <1d> divides Space A partitions {
+			hidden_state<dim2>, cell_state<dim2>, delta_hidden<dim2>, delta_cell<dim2>: block_count(hidden_partitions)
+		}
