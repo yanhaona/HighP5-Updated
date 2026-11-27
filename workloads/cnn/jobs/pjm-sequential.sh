@@ -1,0 +1,10 @@
+#!/bin/bash
+# Replace the account group before submission.
+#PJM --gname YOUR_GROUP
+#PJM -L "rscgrp=small1"
+#PJM -L "node=1"
+#PJM -L "elapse=10:00"
+#PJM -S
+set -eu
+cd "$PJM_O_WORKDIR"
+./cnn-sequential inputs 5 0.01 output-sequential

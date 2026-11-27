@@ -387,30 +387,39 @@ void generateTaskExecutor(TaskGenerator *taskGenerator) {
         programFile << "- (start.tv_sec + start.tv_usec / 1000000.0))" << stmtSeparator;
         programFile << indent << "logFile << \"Memory preparation time: \" << allocationTime";
 	programFile << " << \" Seconds\" << std::endl" << stmtSeparator;
+	programFile << indent << "logFile << \"timing input_processing_and_task_setup_seconds \" << allocationTime";
+	programFile << " << std::endl" << stmtSeparator;
+	programFile << indent << "logFile << \"timing input_processing_seconds \" << allocationTime";
+	programFile << " << std::endl" << stmtSeparator;
 	programFile << indent << "double timeConsumedSoFar = allocationTime" << stmtSeparator;
 	programFile << indent << "logFile.flush()" << stmtSeparator;
 	
 
 	// generate list of communicators that will be used for resolving data dependencies involving communications
+	bool communicatorsNeeded = taskGenerator->hasCommunicators();
+	if (communicatorsNeeded) {
+		programFile << indent << "struct timeval communicatorStart" << stmtSeparator;
+		programFile << indent << "gettimeofday(&communicatorStart, NULL)" << stmtSeparator;
+	}
 	bool communicatorsGenerated = taskGenerator->generateCommunicators(programFile);
+	programFile << indent << "double communicatorSetupTime = 0.0" << stmtSeparator;
 	if (communicatorsGenerated) {
-		/*
-		// log time spent on communicator setup
-		programFile << std::endl;
-		programFile << indent << "// calculating communicators setup time\n";
 		programFile << indent << "gettimeofday(&end, NULL)" << stmtSeparator;
-        	programFile << indent << "double communicatorTime = ((end.tv_sec + end.tv_usec / 1000000.0)";
-        	programFile << std::endl << indent << indent << indent;
-        	programFile << "- (start.tv_sec + start.tv_usec / 1000000.0)) - timeConsumedSoFar" << stmtSeparator;
-        	programFile << indent << "logFile << \"Communicators setup time: \" << communicatorTime";
-		programFile << " << \" Seconds\" << std::endl" << stmtSeparator;
-		programFile << indent << "timeConsumedSoFar += communicatorTime" << stmtSeparator;
-		programFile << indent << "logFile.flush()" << stmtSeparator << std::endl;
-		*/
+		programFile << indent << "communicatorSetupTime = ((end.tv_sec + end.tv_usec / 1000000.0)";
+		programFile << " - (communicatorStart.tv_sec + communicatorStart.tv_usec / 1000000.0))" << stmtSeparator;
+		programFile << indent << "timeConsumedSoFar += communicatorSetupTime" << stmtSeparator;
+		programFile << indent << "logFile << \"timing communication_setup_seconds \" << communicatorSetupTime";
+		programFile << " << std::endl" << stmtSeparator;
+		programFile << indent << "logFile.flush()" << stmtSeparator;
 	}
 
 	// start threads and wait for them to finish execution of the task 
+	programFile << indent << "RS::resetTimingStatistics()" << stmtSeparator;
         taskGenerator->startThreads(programFile);
+	programFile << indent << "double lpsSyncWaitThreadSeconds = RS::getAccumulatedWaitThreadSeconds()" << stmtSeparator;
+	programFile << indent << "double lpsSyncWaitEstimate = lpsSyncWaitThreadSeconds / Threads_Per_Segment" << stmtSeparator;
+	programFile << indent << "logFile << \"timing lps_synchronization_wait_thread_seconds \"";
+	programFile << " << lpsSyncWaitThreadSeconds << std::endl" << stmtSeparator;
 
 	
 	// log time spent on task's computation
@@ -422,6 +431,8 @@ void generateTaskExecutor(TaskGenerator *taskGenerator) {
         programFile << "- (start.tv_sec + start.tv_usec / 1000000.0)) - timeConsumedSoFar" << stmtSeparator;
 	programFile << indent << "logFile << \"Computation time: \" << computationTime";
 	programFile << " << \" Seconds\" << std::endl" << stmtSeparator;
+	programFile << indent << "logFile << \"timing computation_including_communication_seconds \" << computationTime";
+	programFile << " << std::endl" << stmtSeparator;
 	programFile << indent << "timeConsumedSoFar += computationTime" << stmtSeparator;
 	programFile << indent << "logFile.flush()" << stmtSeparator << std::endl;
 	
@@ -438,19 +449,28 @@ void generateTaskExecutor(TaskGenerator *taskGenerator) {
 
 	
 	// if the task involves communications then log the detailed runtime of communication related activities
+	programFile << indent << "double commTime = 0.0" << stmtSeparator;
 	if (communicatorsGenerated) {
 		
 		programFile << indent << "commStat->logStatistics(2" << paramSeparator << "logFile)" << stmtSeparator;
 		programFile << indent << "logFile.flush()" << stmtSeparator << std::endl;
-		programFile << indent << "double commTime = commStat->getTotalCommunicationTime()" << stmtSeparator;
+		programFile << indent << "commTime = commStat->getTotalCommunicationAndSetupTime()" << stmtSeparator;
 		programFile << indent << "logFile << \"Total communication time: \" << commTime";
         	programFile << " << \" Seconds\" << std::endl" << stmtSeparator;
-		programFile << indent << "logFile << \"Computation without communication time: \"";
-		programFile << " << computationTime - commTime << \" Seconds\" << std::endl" << stmtSeparator;
-		programFile << indent << "logFile.flush()" << stmtSeparator;
-		programFile << std::endl;
-		
 	}
+	programFile << indent << "double communicationSyncEstimate = commTime + lpsSyncWaitEstimate + communicatorSetupTime" << stmtSeparator;
+	programFile << indent << "double actualComputationEstimate = computationTime - commTime - lpsSyncWaitEstimate" << stmtSeparator;
+	programFile << indent << "logFile << \"timing communication_plus_lps_sync_estimate_seconds \"";
+	programFile << " << communicationSyncEstimate << std::endl" << stmtSeparator;
+	programFile << indent << "logFile << \"timing communication_sync_seconds \" << communicationSyncEstimate";
+	programFile << " << std::endl" << stmtSeparator;
+	programFile << indent << "logFile << \"timing actual_computation_estimate_seconds \"";
+	programFile << " << actualComputationEstimate << std::endl" << stmtSeparator;
+	programFile << indent << "logFile << \"timing computation_seconds \" << actualComputationEstimate";
+	programFile << " << std::endl" << stmtSeparator;
+	programFile << indent << "logFile << \"timing measured_communication_seconds \" << commTime";
+	programFile << " << std::endl" << stmtSeparator;
+	programFile << indent << "logFile.flush()" << stmtSeparator << std::endl;
 	
 	// execute all task end environment manipulation instructions and cleanup the non-environmental variables
 	programFile << indent << "// doing task end environmental processing and memory cleanup\n"; 
@@ -543,6 +563,8 @@ void generateMain(ProgramDef *programDef, const char *programFile) {
         stream << "- (start.tv_sec + start.tv_usec / 1000000.0))" << stmtSeparator;
         stream << indent << "logFile << \"Execution Time: \" << runningTime << \" Seconds\" << std::endl";
         stream << stmtSeparator;
+	stream << indent << "logFile << \"timing total_program_elapsed_seconds \" << runningTime << std::endl";
+	stream << stmtSeparator;
 	stream << indent << "logFile.flush()" << stmtSeparator << std::endl;
 	
 	// close the log file

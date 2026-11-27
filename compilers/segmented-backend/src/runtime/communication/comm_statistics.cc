@@ -134,6 +134,20 @@ double CommStatistics::getTotalCommunicationTime() {
 	return bufferReadTime + communicationTime + bufferWriteTime;
 }
 
+double CommStatistics::getTotalCommunicationAndSetupTime() {
+	double totalTime = 0.0;
+	for (int i = 0; i < commDependencyNames->NumElements(); i++) {
+		const char *dependency = commDependencyNames->Nth(i);
+		totalTime += *(confinementConstrTimeMap->Lookup(dependency));
+		totalTime += *(bufferSetupTimeMap->Lookup(dependency));
+		totalTime += *(commResourcesSetupTimeMap->Lookup(dependency));
+		totalTime += *(bufferReadTimeMap->Lookup(dependency));
+		totalTime += *(communicationTimeMap->Lookup(dependency));
+		totalTime += *(bufferWriteTimeMap->Lookup(dependency));
+	}
+	return totalTime;
+}
+
 void CommStatistics::recordTiming(Hashtable<double*> *map, const char *dependency, 
                 struct timeval &start, 
 		struct timeval &end) {

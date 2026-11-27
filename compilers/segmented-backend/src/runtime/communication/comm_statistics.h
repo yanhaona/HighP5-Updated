@@ -52,6 +52,8 @@ class CommStatistics {
 
 	// function to find the overall time the task spent on communication 
 	double getTotalCommunicationTime();
+	// includes dependency, buffer, resource-setup, transfer, and buffer-processing timings
+	double getTotalCommunicationAndSetupTime();
   private:
 	void recordTiming(Hashtable<double*> *map, const char *dependency, 
 			struct timeval &start, struct timeval &end);	

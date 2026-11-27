@@ -1,0 +1,50 @@
+Program (args) {
+	// The segmented backend emits per-segment phase timings to its log file.
+	nnEnv = new TaskEnvironment(name: "Feed Forward Inference")
+	bind_input(nnEnv, "x", args.input_file)
+	bind_input(nnEnv, "w1", args.hidden_weights_file)
+	bind_input(nnEnv, "b1", args.hidden_bias_file)
+	bind_input(nnEnv, "w2", args.output_weights_file)
+	bind_input(nnEnv, "b2", args.output_bias_file)
+	execute(task: "Feed Forward Inference"; environment: nnEnv; partition: args.batch_partitions)
+	bind_output(nnEnv, "scores", args.output_file)
+}
+
+Task "Feed Forward Inference":
+	Define:
+		x, w1, w2, hidden, scores: 2d Array of Real double-precision
+		b1, b2: 1d Array of Real double-precision
+	Environment:
+		x, w1, b1, w2, b2: link
+		hidden, scores: create
+	Initialize:
+		hidden.dimension1 = x.dimension1
+		hidden.dimension2 = w1.dimension2
+		scores.dimension1 = x.dimension1
+		scores.dimension2 = w2.dimension2
+	Stages:
+		computeHiddenLayer(x, w1, b1, hidden) {
+			do {
+				value = reduce("sum", x[n][d] * w1[d][h]) + b1[h]
+				if (value > 0.0) {
+					hidden[n][h] = value
+				} else {
+					hidden[n][h] = 0.0
+				}
+			} for n, h in hidden; d in x
+		}
+		computeOutputLayer(hidden, w2, b2, scores) {
+			do {
+				scores[n][c] = reduce("sum", hidden[n][h] * w2[h][c]) + b2[c]
+			} for n, c in scores; h in hidden
+		}
+	Computation:
+		Space A {
+			computeHiddenLayer(x, w1, b1, hidden)
+			computeOutputLayer(hidden, w2, b2, scores)
+		}
+	Partition(batch_partitions):
+		Space A <1d> {
+			x<dim1>, hidden<dim1>, scores<dim1>: block_count(batch_partitions)
+			w1, b1, w2, b2: replicated
+		}

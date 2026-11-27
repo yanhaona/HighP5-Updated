@@ -1,0 +1,254 @@
+Function cnn_exp(value) {
+	result = 0.0
+	@Extern {
+		@Language "C++"
+		@Includes { math.h }
+		${ result = exp(value); }$
+	}
+	return result
+}
+
+Function cnn_log(value) {
+	result = 0.0
+	@Extern {
+		@Language "C++"
+		@Includes { math.h }
+		${ result = log(value); }$
+	}
+	return result
+}
+
+Program (args) {
+	// The segmented backend emits per-segment phase timings to its log file.
+	cnnEnv = new TaskEnvironment(name: "CNN Training")
+	bind_input(cnnEnv, "images", args.images_file)
+	bind_input(cnnEnv, "labels", args.labels_file)
+	bind_input(cnnEnv, "conv_weights", args.conv_weights_file)
+	bind_input(cnnEnv, "conv_bias", args.conv_bias_file)
+	bind_input(cnnEnv, "dense_weights", args.dense_weights_file)
+	bind_input(cnnEnv, "dense_bias", args.dense_bias_file)
+	cnnEnv.epochs = args.epochs
+	cnnEnv.learning_rate = args.learning_rate
+	execute(task: "CNN Training"; environment: cnnEnv; partition: args.filter_partitions)
+	bind_output(cnnEnv, "conv_weights", args.conv_weights_final_file)
+	bind_output(cnnEnv, "conv_bias", args.conv_bias_final_file)
+	bind_output(cnnEnv, "dense_weights", args.dense_weights_final_file)
+	bind_output(cnnEnv, "dense_bias", args.dense_bias_final_file)
+	bind_output(cnnEnv, "loss_history", args.loss_file)
+	bind_output(cnnEnv, "probabilities_out", args.probabilities_file)
+}
+
+Task "CNN Training":
+	Define:
+		images: 3d Array of Real double-precision
+		labels: 1d Array of Integer
+		conv_weights: 3d Array of Real double-precision
+		conv_bias, dense_bias: 1d Array of Real double-precision
+		dense_weights: 2d Array of Real double-precision
+		conv_pre, conv_act, conv_delta: 3d Array of Real double-precision
+		pool_values, pool_delta: 1d Array of Real double-precision
+		pool_switch: 1d Array of Integer
+		logits, probabilities, output_delta: 1d Array of Real double-precision
+		grad_conv_weights: 3d Array of Real double-precision
+		grad_conv_bias: 1d Array of Real double-precision
+		grad_dense_weights: 2d Array of Real double-precision
+		grad_dense_bias: 1d Array of Real double-precision
+		probabilities_out: 2d Array of Real double-precision
+		loss_history: 1d Array of Real double-precision
+		epochs: Integer
+		learning_rate: Real double-precision
+		softmax_max, softmax_sum, sample_loss: Real double-precision Reduction
+	Environment:
+		images, labels, conv_weights, conv_bias, dense_weights, dense_bias: link
+		epochs, learning_rate: link
+		conv_pre, conv_act, conv_delta, pool_values, pool_delta, pool_switch: create
+		logits, probabilities, output_delta: create
+		grad_conv_weights, grad_conv_bias, grad_dense_weights, grad_dense_bias: create
+		probabilities_out, loss_history: create
+	Initialize:
+		conv_pre.dimension1 = conv_weights.dimension1
+		conv_pre.dimension2 = images.dimension2 - conv_weights.dimension2 + 1
+		conv_pre.dimension3 = images.dimension3 - conv_weights.dimension3 + 1
+		conv_act.dimension1 = conv_pre.dimension1
+		conv_act.dimension2 = conv_pre.dimension2
+		conv_act.dimension3 = conv_pre.dimension3
+		conv_delta.dimension1 = conv_pre.dimension1
+		conv_delta.dimension2 = conv_pre.dimension2
+		conv_delta.dimension3 = conv_pre.dimension3
+		pool_values.dimension = conv_pre.dimension1 * (conv_pre.dimension2 / 2) * (conv_pre.dimension3 / 2)
+		pool_delta.dimension = pool_values.dimension
+		pool_switch.dimension = pool_values.dimension
+		logits.dimension = dense_weights.dimension2
+		probabilities.dimension = dense_weights.dimension2
+		output_delta.dimension = dense_weights.dimension2
+		grad_conv_weights.dimension = conv_weights.dimension
+		grad_conv_bias.dimension = conv_bias.dimension
+		grad_dense_weights.dimension = dense_weights.dimension
+		grad_dense_bias.dimension = dense_bias.dimension
+		probabilities_out.dimension1 = images.dimension1
+		probabilities_out.dimension2 = dense_weights.dimension2
+		loss_history.dimension = epochs
+	Stages:
+		clear_conv_gradients(gcw, gcb) {
+			do { gcw[f][ky][kx] = 0.0 } for f, ky, kx in gcw
+			do { gcb[f] = 0.0 } for f in gcb
+		}
+		clear_dense_gradients(gdw, gdb) {
+			do { gdw[p][c] = 0.0 } for p, c in gdw
+			do { gdb[c] = 0.0 } for c in gdb
+		}
+		convolve_and_relu(images, sample, conv_weights, conv_bias, conv_pre, conv_act) {
+			do {
+				conv_pre[f][y][x] = reduce("sum", images[sample][y + ky][x + kx] * conv_weights[f][ky][kx]) + conv_bias[f]
+				if (conv_pre[f][y][x] > 0.0) { conv_act[f][y][x] = conv_pre[f][y][x] }
+				else { conv_act[f][y][x] = 0.0 }
+			} for f, y, x in conv_pre; ky, kx in conv_weights
+		}
+		max_pool_2x2(conv_act, pool_values, pool_switch) {
+			do {
+				cells_per_filter = (conv_act.dimension2 / 2) * (conv_act.dimension3 / 2)
+				filter = p / cells_per_filter
+				within_filter = p % cells_per_filter
+				pool_y = within_filter / (conv_act.dimension3 / 2)
+				pool_x = within_filter % (conv_act.dimension3 / 2)
+				y = 2 * pool_y
+				x = 2 * pool_x
+				maximum = conv_act[filter][y][x]
+				switch_index = y * conv_act.dimension3 + x
+				if (conv_act[filter][y][x + 1] > maximum) {
+					maximum = conv_act[filter][y][x + 1]
+					switch_index = y * conv_act.dimension3 + x + 1
+				}
+				if (conv_act[filter][y + 1][x] > maximum) {
+					maximum = conv_act[filter][y + 1][x]
+					switch_index = (y + 1) * conv_act.dimension3 + x
+				}
+				if (conv_act[filter][y + 1][x + 1] > maximum) {
+					maximum = conv_act[filter][y + 1][x + 1]
+					switch_index = (y + 1) * conv_act.dimension3 + x + 1
+				}
+				pool_values[p] = maximum
+				pool_switch[p] = switch_index
+			} for p in pool_values
+		}
+		compute_logits(pool_values, dense_weights, dense_bias, logits) {
+			do { logits[c] = reduce("sum", pool_values[p] * dense_weights[p][c]) + dense_bias[c] }
+				for c in logits; p in pool_values
+		}
+		find_max(logits, result) {
+			do { reduce(result, "max", logits[c]) } for c in logits
+		}
+		find_exp_sum(logits, maximum, result) {
+			do { reduce(result, "sum", cnn_exp(logits[c] - maximum)) } for c in logits
+		}
+		apply_softmax(logits, maximum, denominator, probabilities) {
+			do { probabilities[c] = cnn_exp(logits[c] - maximum) / denominator } for c in probabilities
+		}
+		cross_entropy(logits, labels, sample, maximum, denominator, result) {
+			label = labels[sample]
+			do {
+				if (c == label) { reduce(result, "sum", cnn_log(denominator) + maximum - logits[c]) }
+			} for c in logits
+		}
+		compute_output_delta(probabilities, labels, sample, output_delta) {
+			label = labels[sample]
+			do {
+				if (c == label) { output_delta[c] = probabilities[c] - 1.0 }
+				else { output_delta[c] = probabilities[c] }
+			} for c in output_delta
+		}
+		accumulate_dense_gradient(pool_values, output_delta, grad_dense_weights, grad_dense_bias) {
+			do { grad_dense_weights[p][c] = grad_dense_weights[p][c] + pool_values[p] * output_delta[c] }
+				for p, c in grad_dense_weights
+			do { grad_dense_bias[c] = grad_dense_bias[c] + output_delta[c] } for c in grad_dense_bias
+		}
+		compute_pool_delta(dense_weights, output_delta, pool_delta) {
+			do { pool_delta[p] = reduce("sum", dense_weights[p][c] * output_delta[c]) }
+				for p in pool_delta; c in output_delta
+		}
+		compute_conv_delta(conv_pre, pool_delta, pool_switch, conv_delta) {
+			do { conv_delta[f][y][x] = 0.0 } for f, y, x in conv_delta
+			do {
+				cells_per_filter = (conv_pre.dimension2 / 2) * (conv_pre.dimension3 / 2)
+				filter = p / cells_per_filter
+				row_major_index = pool_switch[p]
+				y = row_major_index / conv_pre.dimension3
+				x = row_major_index % conv_pre.dimension3
+				if (conv_pre[filter][y][x] > 0.0) { conv_delta[filter][y][x] = pool_delta[p] }
+			} for p in pool_delta
+		}
+		accumulate_conv_gradient(images, sample, conv_delta, grad_conv_weights, grad_conv_bias) {
+			do {
+				grad_conv_weights[f][ky][kx] = grad_conv_weights[f][ky][kx] +
+					reduce("sum", images[sample][y + ky][x + kx] * conv_delta[f][y][x])
+			} for f, ky, kx in grad_conv_weights; y, x in conv_delta
+			do { grad_conv_bias[f] = grad_conv_bias[f] + reduce("sum", conv_delta[f][y][x]) }
+				for f in grad_conv_bias; y, x in conv_delta
+		}
+		apply_conv_gradient(conv_weights, conv_bias, grad_conv_weights, grad_conv_bias,
+						 learning_rate, batch_size) {
+			do { conv_weights[f][ky][kx] = conv_weights[f][ky][kx] - learning_rate * grad_conv_weights[f][ky][kx] / batch_size }
+				for f, ky, kx in conv_weights
+			do { conv_bias[f] = conv_bias[f] - learning_rate * grad_conv_bias[f] / batch_size } for f in conv_bias
+		}
+		apply_dense_gradient(dense_weights, dense_bias, grad_dense_weights, grad_dense_bias,
+						 learning_rate, batch_size) {
+			do { dense_weights[p][c] = dense_weights[p][c] - learning_rate * grad_dense_weights[p][c] / batch_size }
+				for p, c in dense_weights
+			do { dense_bias[c] = dense_bias[c] - learning_rate * grad_dense_bias[c] / batch_size } for c in dense_bias
+		}
+	Computation:
+		Space A {
+			epoch = 0
+			do {
+				Space B { clear_conv_gradients(grad_conv_weights, grad_conv_bias) }
+				clear_dense_gradients(grad_dense_weights, grad_dense_bias)
+				epoch_loss = 0.0
+				sample = 0
+				do {
+					Space B { convolve_and_relu(images, sample, conv_weights, conv_bias, conv_pre, conv_act) }
+					max_pool_2x2(conv_act, pool_values, pool_switch)
+					compute_logits(pool_values, dense_weights, dense_bias, logits)
+					find_max(logits, softmax_max)
+					find_exp_sum(logits, softmax_max, softmax_sum)
+					apply_softmax(logits, softmax_max, softmax_sum, probabilities)
+					cross_entropy(logits, labels, sample, softmax_max, softmax_sum, sample_loss)
+					epoch_loss = epoch_loss + sample_loss
+					compute_output_delta(probabilities, labels, sample, output_delta)
+					accumulate_dense_gradient(pool_values, output_delta, grad_dense_weights, grad_dense_bias)
+					compute_pool_delta(dense_weights, output_delta, pool_delta)
+					compute_conv_delta(conv_pre, pool_delta, pool_switch, conv_delta)
+					Space B { accumulate_conv_gradient(images, sample, conv_delta, grad_conv_weights, grad_conv_bias) }
+					sample = sample + 1
+				} while sample < images.dimension1
+				loss_history[epoch] = epoch_loss / images.dimension1
+				Space B { apply_conv_gradient(conv_weights, conv_bias, grad_conv_weights,
+					grad_conv_bias, learning_rate, images.dimension1) }
+				apply_dense_gradient(dense_weights, dense_bias, grad_dense_weights,
+					grad_dense_bias, learning_rate, images.dimension1)
+				epoch = epoch + 1
+			} while epoch < epochs
+			// Save final probabilities with the trained parameters.
+			sample = 0
+			do {
+				Space B { convolve_and_relu(images, sample, conv_weights, conv_bias, conv_pre, conv_act) }
+				max_pool_2x2(conv_act, pool_values, pool_switch)
+				compute_logits(pool_values, dense_weights, dense_bias, logits)
+				find_max(logits, softmax_max)
+				find_exp_sum(logits, softmax_max, softmax_sum)
+				apply_softmax(logits, softmax_max, softmax_sum, probabilities)
+				do { probabilities_out[sample][c] = probabilities[c] } for c in probabilities
+				sample = sample + 1
+			} while sample < images.dimension1
+		}
+	Partition(filter_partitions):
+		Space A <un-partitioned> {
+			images, labels, pool_values, pool_delta, pool_switch, logits, probabilities: replicated
+			dense_weights, dense_bias, loss_history, probabilities_out: replicated
+		}
+		Space B <1d> divides Space A partitions {
+			conv_weights<dim1>: block_count(filter_partitions)
+			conv_bias: block_count(filter_partitions)
+			conv_pre<dim1>, conv_act<dim1>, conv_delta<dim1>: block_count(filter_partitions)
+			grad_conv_weights<dim1>, grad_conv_bias: block_count(filter_partitions)
+		}

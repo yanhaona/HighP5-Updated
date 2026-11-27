@@ -49,6 +49,8 @@ class RS {
 	RS(int size);
 	void wait(int iteration);
 	void signal(int iteration);
+	static void resetTimingStatistics();
+	static double getAccumulatedWaitThreadSeconds();
 };
 
 #endif

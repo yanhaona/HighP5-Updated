@@ -1,0 +1,227 @@
+Function rnn_exp(value) {
+	result = 0.0
+	@Extern {
+		@Language "C++"
+		@Includes { math.h }
+		${ result = exp(value); }$
+	}
+	return result
+}
+
+Function rnn_log(value) {
+	result = 0.0
+	@Extern {
+		@Language "C++"
+		@Includes { math.h }
+		${ result = log(value); }$
+	}
+	return result
+}
+
+Function rnn_tanh(value) {
+	result = 0.0
+	@Extern {
+		@Language "C++"
+		@Includes { math.h }
+		${ result = tanh(value); }$
+	}
+	return result
+}
+
+Program (args) {
+	// The segmented backend writes per-segment input/setup, computation,
+	// communication/synchronization, and elapsed-time log messages.
+	rnnEnv = new TaskEnvironment(name: "RNN Training")
+	bind_input(rnnEnv, "sequences", args.sequences_file)
+	bind_input(rnnEnv, "labels", args.labels_file)
+	bind_input(rnnEnv, "input_weights", args.input_weights_file)
+	bind_input(rnnEnv, "recurrent_weights", args.recurrent_weights_file)
+	bind_input(rnnEnv, "hidden_bias", args.hidden_bias_file)
+	bind_input(rnnEnv, "output_weights", args.output_weights_file)
+	bind_input(rnnEnv, "output_bias", args.output_bias_file)
+	rnnEnv.epochs = args.epochs
+	rnnEnv.learning_rate = args.learning_rate
+	execute(task: "RNN Training"; environment: rnnEnv; partition: args.hidden_partitions)
+	bind_output(rnnEnv, "input_weights", args.input_weights_final_file)
+	bind_output(rnnEnv, "recurrent_weights", args.recurrent_weights_final_file)
+	bind_output(rnnEnv, "hidden_bias", args.hidden_bias_final_file)
+	bind_output(rnnEnv, "output_weights", args.output_weights_final_file)
+	bind_output(rnnEnv, "output_bias", args.output_bias_final_file)
+	bind_output(rnnEnv, "loss_history", args.loss_file)
+	bind_output(rnnEnv, "probabilities_out", args.probabilities_file)
+}
+
+Task "RNN Training":
+	Define:
+		sequences: 3d Array of Real double-precision
+		labels: 1d Array of Integer
+		input_weights: 2d Array of Real double-precision
+		recurrent_weights: 2d Array of Real double-precision
+		hidden_bias, output_bias: 1d Array of Real double-precision
+		output_weights: 2d Array of Real double-precision
+		states, preactivations, state_delta, delta_hidden: 2d Array of Real double-precision
+		logits, probabilities, output_delta: 1d Array of Real double-precision
+		grad_input_weights, grad_recurrent_weights: 2d Array of Real double-precision
+		grad_hidden_bias, grad_output_bias: 1d Array of Real double-precision
+		grad_output_weights: 2d Array of Real double-precision
+		probabilities_out: 2d Array of Real double-precision
+		loss_history: 1d Array of Real double-precision
+		epochs: Integer
+		learning_rate: Real double-precision
+		softmax_max, softmax_sum, sample_loss: Real double-precision Reduction
+	Environment:
+		sequences, labels, input_weights, recurrent_weights: link
+		hidden_bias, output_weights, output_bias: link
+		epochs, learning_rate: link
+		states, preactivations, state_delta, delta_hidden: create
+		logits, probabilities, output_delta: create
+		grad_input_weights, grad_recurrent_weights: create
+		grad_hidden_bias, grad_output_weights, grad_output_bias: create
+		probabilities_out, loss_history: create
+	Initialize:
+		states.dimension1 = sequences.dimension2 + 1
+		states.dimension2 = input_weights.dimension2
+		preactivations.dimension1 = sequences.dimension2
+		preactivations.dimension2 = input_weights.dimension2
+		state_delta.dimension1 = sequences.dimension2
+		state_delta.dimension2 = input_weights.dimension2
+		delta_hidden.dimension1 = sequences.dimension2 + 1
+		delta_hidden.dimension2 = input_weights.dimension2
+		logits.dimension = output_weights.dimension2
+		probabilities.dimension = output_weights.dimension2
+		output_delta.dimension = output_weights.dimension2
+		grad_input_weights.dimension1 = input_weights.dimension1
+		grad_input_weights.dimension2 = input_weights.dimension2
+		grad_recurrent_weights.dimension1 = recurrent_weights.dimension1
+		grad_recurrent_weights.dimension2 = recurrent_weights.dimension2
+		grad_hidden_bias.dimension = hidden_bias.dimension
+		grad_output_weights.dimension1 = output_weights.dimension1
+		grad_output_weights.dimension2 = output_weights.dimension2
+		grad_output_bias.dimension = output_bias.dimension
+		probabilities_out.dimension1 = sequences.dimension1
+		probabilities_out.dimension2 = output_weights.dimension2
+		loss_history.dimension = epochs
+	Stages:
+		clear_gradients(giw, grw, ghb, gow, gob) {
+			do { giw[i][h] = 0.0 } for i, h in giw
+			do { grw[k][h] = 0.0 } for k, h in grw
+			do { ghb[h] = 0.0 } for h in ghb
+			do { gow[h][c] = 0.0 } for h, c in gow
+			do { gob[c] = 0.0 } for c in gob
+		}
+		forward_recurrence(sequences, sample, input_weights, recurrent_weights, hidden_bias, states, preactivations) {
+			do {
+				preactivations[t][h] = reduce("sum", sequences[sample][t][i] * input_weights[i][h]) +
+					reduce("sum", states[t][k] * recurrent_weights[k][h]) + hidden_bias[h]
+				states[t + 1][h] = rnn_tanh(preactivations[t][h])
+			} for t, h in preactivations; i in sequences[sample][t]; k in states[t]
+		}
+		compute_logits(states, output_weights, output_bias, logits) {
+			do { logits[c] = reduce("sum", states[states.dimension1 - 1][h] * output_weights[h][c]) + output_bias[c] }
+				for c in logits; h in output_weights
+		}
+		find_max(logits, result) {
+			do { reduce(result, "max", logits[c]) } for c in logits
+		}
+		find_exp_sum(logits, maximum, result) {
+			do { reduce(result, "sum", rnn_exp(logits[c] - maximum)) } for c in logits
+		}
+		apply_softmax(logits, maximum, denominator, probabilities) {
+			do { probabilities[c] = rnn_exp(logits[c] - maximum) / denominator } for c in probabilities
+		}
+		cross_entropy(logits, labels, sample, maximum, denominator, result) {
+			label = labels[sample]
+			do { if (c == label) { reduce(result, "sum", rnn_log(denominator) + maximum - logits[c]) } } for c in logits
+		}
+		compute_output_delta(probabilities, labels, sample, output_delta) {
+			label = labels[sample]
+			do { if (c == label) { output_delta[c] = probabilities[c] - 1.0 }
+				else { output_delta[c] = probabilities[c] } } for c in output_delta
+		}
+		accumulate_output_gradient(states, output_delta, grad_output_weights, grad_output_bias) {
+			last = states.dimension1 - 1
+			do { grad_output_weights[h][c] = grad_output_weights[h][c] + states[last][h] * output_delta[c] }
+				for h, c in grad_output_weights
+			do { grad_output_bias[c] = grad_output_bias[c] + output_delta[c] } for c in grad_output_bias
+		}
+		initialize_last_delta(output_weights, output_delta, delta_hidden) {
+			last = delta_hidden.dimension1 - 1
+			do { delta_hidden[last][h] = reduce("sum", output_weights[h][c] * output_delta[c]) }
+				for h in delta_hidden[last]; c in output_delta
+		}
+		backpropagate_step(states, preactivations, sequences, sample, input_weights, recurrent_weights, delta_hidden,
+					  state_delta, grad_input_weights, grad_recurrent_weights, grad_hidden_bias, step) {
+			do {
+				state_delta[step][h] = delta_hidden[step + 1][h] *
+					(1.0 - states[step + 1][h] * states[step + 1][h])
+				grad_hidden_bias[h] = grad_hidden_bias[h] + state_delta[step][h]
+				do { grad_input_weights[i][h] = grad_input_weights[i][h] + sequences[sample][step][i] * state_delta[step][h] }
+					for i in sequences[sample][step]
+				do { grad_recurrent_weights[k][h] = grad_recurrent_weights[k][h] + states[step][k] * state_delta[step][h] }
+					for k in states[step]
+			} for h in hidden_bias
+			do { delta_hidden[step][k] = reduce("sum", recurrent_weights[k][h] * state_delta[step][h]) }
+				for k in hidden_bias; h in hidden_bias
+		}
+		apply_gradients(input_weights, recurrent_weights, hidden_bias, output_weights, output_bias,
+						giw, grw, ghb, gow, gob, learning_rate, batch_size) {
+			do { input_weights[i][h] = input_weights[i][h] - learning_rate * giw[i][h] / batch_size } for i, h in input_weights
+			do { recurrent_weights[k][h] = recurrent_weights[k][h] - learning_rate * grw[k][h] / batch_size } for k, h in recurrent_weights
+			do { hidden_bias[h] = hidden_bias[h] - learning_rate * ghb[h] / batch_size } for h in hidden_bias
+			do { output_weights[h][c] = output_weights[h][c] - learning_rate * gow[h][c] / batch_size } for h, c in output_weights
+			do { output_bias[c] = output_bias[c] - learning_rate * gob[c] / batch_size } for c in output_bias
+		}
+	Computation:
+		Space A {
+			epoch = 0
+			do {
+				clear_gradients(grad_input_weights, grad_recurrent_weights, grad_hidden_bias,
+					grad_output_weights, grad_output_bias)
+				epoch_loss = 0.0
+			sample = 0
+			do {
+				do { states[0][h] = 0.0 } for h in hidden_bias
+				Space B { forward_recurrence(sequences, sample, input_weights, recurrent_weights, hidden_bias, states, preactivations) }
+				compute_logits(states, output_weights, output_bias, logits)
+				find_max(logits, softmax_max)
+				find_exp_sum(logits, softmax_max, softmax_sum)
+				apply_softmax(logits, softmax_max, softmax_sum, probabilities)
+				cross_entropy(logits, labels, sample, softmax_max, softmax_sum, sample_loss)
+				epoch_loss = epoch_loss + sample_loss
+				compute_output_delta(probabilities, labels, sample, output_delta)
+				accumulate_output_gradient(states, output_delta, grad_output_weights, grad_output_bias)
+				initialize_last_delta(output_weights, output_delta, delta_hidden)
+				step = sequences.dimension2 - 1
+				do {
+					Space B { backpropagate_step(states, preactivations, sequences, sample, input_weights, recurrent_weights,
+						delta_hidden, state_delta, grad_input_weights, grad_recurrent_weights, grad_hidden_bias, step) }
+					step = step - 1
+				} while step >= 0
+				sample = sample + 1
+			} while sample < sequences.dimension1
+			loss_history[epoch] = epoch_loss / sequences.dimension1
+			apply_gradients(input_weights, recurrent_weights, hidden_bias, output_weights, output_bias,
+				grad_input_weights, grad_recurrent_weights, grad_hidden_bias, grad_output_weights,
+				grad_output_bias, learning_rate, sequences.dimension1)
+			epoch = epoch + 1
+			} while epoch < epochs
+			sample = 0
+			do {
+				do { states[0][h] = 0.0 } for h in hidden_bias
+				Space B { forward_recurrence(sequences, sample, input_weights, recurrent_weights, hidden_bias, states, preactivations) }
+				compute_logits(states, output_weights, output_bias, logits)
+				find_max(logits, softmax_max)
+				find_exp_sum(logits, softmax_max, softmax_sum)
+				apply_softmax(logits, softmax_max, softmax_sum, probabilities)
+				do { probabilities_out[sample][c] = probabilities[c] } for c in probabilities
+				sample = sample + 1
+			} while sample < sequences.dimension1
+		}
+	Partition(hidden_partitions):
+		Space A <un-partitioned> {
+			sequences, labels, input_weights, recurrent_weights, hidden_bias: replicated
+			output_weights, output_bias, probabilities_out, loss_history: replicated
+		}
+		Space B <1d> divides Space A partitions {
+			states<dim2>, preactivations<dim2>, state_delta<dim2>, delta_hidden<dim2>: block_count(hidden_partitions)
+		}

@@ -1,0 +1,178 @@
+Program (args) {
+	// The segmented backend emits per-segment phase timings to its log file.
+	trainEnv = new TaskEnvironment(name: "Feed Forward Training")
+	bind_input(trainEnv, "x", args.x_file)
+	bind_input(trainEnv, "labels", args.labels_file)
+	bind_input(trainEnv, "w1", args.w1_file)
+	bind_input(trainEnv, "b1", args.b1_file)
+	bind_input(trainEnv, "w2", args.w2_file)
+	bind_input(trainEnv, "b2", args.b2_file)
+	trainEnv.epochs = args.epochs
+	trainEnv.learning_rate = args.learning_rate
+	execute(task: "Feed Forward Training"; environment: trainEnv; partition: args.partitions)
+	bind_output(trainEnv, "w1", args.w1_final_file)
+	bind_output(trainEnv, "b1", args.b1_final_file)
+	bind_output(trainEnv, "w2", args.w2_final_file)
+	bind_output(trainEnv, "b2", args.b2_final_file)
+	bind_output(trainEnv, "loss_history", args.loss_file)
+	bind_output(trainEnv, "probabilities_out", args.probabilities_file)
+}
+
+Task "Feed Forward Training":
+	Define:
+		x, w1, w2: 2d Array of Real double-precision
+		labels: 1d Array of Integer
+		b1, b2, z1, a1, hidden_delta: 1d Array of Real double-precision
+		logits, probabilities, output_delta: 1d Array of Real double-precision
+		probabilities_out: 2d Array of Real double-precision
+		loss_history: 1d Array of Real double-precision
+		epochs: Integer
+		learning_rate: Real double-precision
+		row_max, exp_sum: Real double-precision Reduction
+		sample_loss: Real double-precision Reduction
+	Environment:
+		x, labels, w1, b1, w2, b2, epochs, learning_rate: link
+		z1, a1, hidden_delta, logits, probabilities, output_delta: create
+		loss_history, probabilities_out: create
+	Initialize:
+		z1.dimension = w1.dimension2
+		a1.dimension = w1.dimension2
+		hidden_delta.dimension = w1.dimension2
+		logits.dimension = w2.dimension2
+		probabilities.dimension = w2.dimension2
+		output_delta.dimension = w2.dimension2
+		loss_history.dimension = epochs
+		probabilities_out.dimension1 = x.dimension1
+		probabilities_out.dimension2 = w2.dimension2
+	Stages:
+			// exp/log are routed through the C++ math library for portability.
+			stable_exp(value) {
+				result = 0.0
+				@Extern {
+					@Language "C++"
+					@Includes { math.h }
+					${ result = exp(value); }$
+				}
+				return result
+			}
+			stable_log(value) {
+				result = 0.0
+				@Extern {
+					@Language "C++"
+					@Includes { math.h }
+					${ result = log(value); }$
+				}
+				return result
+			}
+		compute_hidden(x, w1, b1, z1, a1, sample) {
+			do {
+				z1[h] = reduce("sum", x[sample][d] * w1[d][h]) + b1[h]
+				if (z1[h] > 0.0) { a1[h] = z1[h] } else { a1[h] = 0.0 }
+			} for h in a1; d in x
+		}
+		compute_logits(a1, w2, b2, logits) {
+			do {
+				logits[c] = reduce("sum", a1[h] * w2[h][c]) + b2[c]
+			} for c in logits; h in a1
+		}
+		find_logit_max(logits, result) {
+			do { reduce(result, "max", logits[c]) } for c in logits
+		}
+		compute_exp_sum(logits, maximum, result) {
+			do {
+				reduce(result, "sum", stable_exp(logits[c] - maximum))
+			} for c in logits
+		}
+		apply_softmax(logits, maximum, denominator, probabilities) {
+			do { probabilities[c] = stable_exp(logits[c] - maximum) / denominator } for c in probabilities
+		}
+		compute_cross_entropy(logits, labels, maximum, denominator, sample, result) {
+			label = labels[sample]
+			do {
+				if (c == label) {
+					reduce(result, "sum", stable_log(denominator) + maximum - logits[c])
+				}
+			} for c in logits
+		}
+		compute_output_delta(probabilities, labels, output_delta, sample) {
+			label = labels[sample]
+			do {
+				if (c == label) { output_delta[c] = probabilities[c] - 1.0 }
+				else { output_delta[c] = probabilities[c] }
+			} for c in output_delta
+		}
+		compute_hidden_delta(z1, w2, output_delta, hidden_delta) {
+			do {
+				gradient = reduce("sum", w2[h][c] * output_delta[c])
+				if (z1[h] > 0.0) { hidden_delta[h] = gradient }
+				else { hidden_delta[h] = 0.0 }
+			} for h in hidden_delta; c in output_delta
+		}
+		update_output(a1, output_delta, w2, b2, learning_rate) {
+			do {
+				w2[h][c] = w2[h][c] - learning_rate * a1[h] * output_delta[c]
+			} for h, c in w2
+			do { b2[c] = b2[c] - learning_rate * output_delta[c] } for c in b2
+		}
+		update_hidden(x, hidden_delta, w1, b1, learning_rate, sample) {
+			do {
+				w1[d][h] = w1[d][h] - learning_rate * x[sample][d] * hidden_delta[h]
+			} for d, h in w1
+			do { b1[h] = b1[h] - learning_rate * hidden_delta[h] } for h in b1
+		}
+		store_loss(loss_history, epoch, total_loss, batch_size) {
+			loss_history[epoch] = total_loss / batch_size
+		}
+	Computation:
+		Space A {
+			epoch = 0
+			do {
+				total_loss = 0.0
+				sample = 0
+				do {
+					Space B { compute_hidden(x, w1, b1, z1, a1, sample) }
+					Space C { compute_logits(a1, w2, b2, logits) }
+					Space C {
+						find_logit_max(logits, Space A: row_max)
+					}
+					Space C {
+						compute_exp_sum(logits, row_max, Space A: exp_sum)
+					}
+					Space C { apply_softmax(logits, row_max, exp_sum, probabilities) }
+					Space C {
+						compute_cross_entropy(logits, labels, row_max, exp_sum, sample, Space A: sample_loss)
+					}
+					total_loss = total_loss + sample_loss
+					Space C { compute_output_delta(probabilities, labels, output_delta, sample) }
+					// Must read the old w2 before update_output changes it.
+					Space B { compute_hidden_delta(z1, w2, output_delta, hidden_delta) }
+					Space C { update_output(a1, output_delta, w2, b2, learning_rate) }
+					Space B { update_hidden(x, hidden_delta, w1, b1, learning_rate, sample) }
+					sample = sample + 1
+				} while sample < x.dimension1
+			store_loss(loss_history, epoch, total_loss, x.dimension1)
+				epoch = epoch + 1
+			} while epoch < epochs
+
+			// Export final probabilities using the trained parameters.
+			sample = 0
+			do {
+				Space B { compute_hidden(x, w1, b1, z1, a1, sample) }
+				Space C { compute_logits(a1, w2, b2, logits) }
+				Space C { find_logit_max(logits, Space A: row_max) }
+				Space C { compute_exp_sum(logits, row_max, Space A: exp_sum) }
+				Space C { apply_softmax(logits, row_max, exp_sum, probabilities) }
+				do { probabilities_out[sample][c] = probabilities[c] } for c in probabilities
+				sample = sample + 1
+			} while sample < x.dimension1
+		}
+	Partition(partitions):
+		Space A <un-partitioned> {
+			x, labels, loss_history, probabilities_out, b1, b2: replicated
+		}
+		Space B <1d> divides Space A partitions {
+			w1<dim2>, z1, a1, hidden_delta: block_count(partitions)
+		}
+		Space C <1d> divides Space A partitions {
+			w2<dim2>, logits, probabilities, output_delta: block_count(partitions)
+		}

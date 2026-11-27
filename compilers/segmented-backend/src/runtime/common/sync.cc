@@ -12,8 +12,20 @@ Copyright 2015 by Andrew Grimshaw
 #include <pthread.h>
 #include <semaphore.h>
 #include <math.h>
+#include <atomic>
+#include <chrono>
 
 #include "sync.h"
+
+namespace {
+std::atomic<long long> syncWaitNanoseconds(0);
+
+void recordSyncWait(const std::chrono::steady_clock::time_point& start,
+			const std::chrono::steady_clock::time_point& end) {
+	const long long nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
+	syncWaitNanoseconds.fetch_add(nanoseconds, std::memory_order_relaxed);
+}
+}
 
 
 Barrier::Barrier(int size) {
@@ -66,10 +78,24 @@ RS::RS(int size): b(size) {
 
 
 void RS::signal(int iteration) {
-	b.wait();return;
+	const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+	b.wait();
+	const std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now();
+	recordSyncWait(start, end);
 } 
 
 void RS::wait(int iteration) {
-	b.wait();return;
+	const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+	b.wait();
+	const std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now();
+	recordSyncWait(start, end);
+}
+
+void RS::resetTimingStatistics() {
+	syncWaitNanoseconds.store(0, std::memory_order_relaxed);
+}
+
+double RS::getAccumulatedWaitThreadSeconds() {
+	return static_cast<double>(syncWaitNanoseconds.load(std::memory_order_relaxed)) / 1000000000.0;
 }
 
